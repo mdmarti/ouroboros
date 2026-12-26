@@ -149,7 +149,7 @@ def model_vs_baselines(
     second derivative. Vocalizations longer than `max_len_s` are skipped (integration is slow).
     """
     os.makedirs(save_dir, exist_ok=True)
-    model = load_best_model(resolve_model_path(model_path), device=device)
+    model, _ = load_best_model(resolve_model_path(model_path), device=device)
     audios, sr = get_segmented_audio(
         audio_dir, seg_dir, audio_id=audio_id, max_vocs=n_vocs * 3, seed=seed,
         training=False, padding=padding, shuffle_order=True,

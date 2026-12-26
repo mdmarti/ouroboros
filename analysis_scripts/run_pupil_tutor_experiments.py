@@ -215,7 +215,7 @@ def embed(
     os.makedirs(fnc_dir, exist_ok=True)
     todo = [(b, r) for b, r in product(birds, ROLES)
             if not os.path.isfile(os.path.join(fnc_dir, _fn(b, r)))]
-    model = (load_best_model(resolve_model_path(model_path, os.path.join(save_dir, "model")), device=device)
+    model = (load_best_model(resolve_model_path(model_path, os.path.join(save_dir, "model")), device=device)[0]
              if todo else None)
 
     for b, role in todo:

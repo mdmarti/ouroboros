@@ -8,7 +8,8 @@ Run the scripts from the repository root so that `train`, `data`, `model` etc. a
 
 import glob
 import os
-from typing import Sequence
+import re
+from typing import Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -34,16 +35,18 @@ def format_axis(ax, title="", xlabel="", ylabel=""):
     return ax
 
 
-def find_best_checkpoint_dir(model_dir: str) -> str:
+def find_best_checkpoint_dir(model_dir: str) -> Tuple[str, Optional[float]]:
     """
     `model_cv_lambdas` writes one folder per regularization strength plus `cv_errs.csv`
     (whose "test MSE" column is actually test R^2, so the best model is the argmax).
-    Returns the folder of the best model. If there is no `cv_errs.csv`, `model_dir`
-    is assumed to already be a single model's folder.
+    Returns the folder of the best model and its lambda. If there is no `cv_errs.csv`, `model_dir`
+    is assumed to already be a single model's folder; its lambda is read from the folder's name
+    (`..._lambda_<lambda>`), and is None if the name does not say.
     """
     csv = os.path.join(model_dir, "cv_errs.csv")
     if not os.path.isfile(csv):
-        return model_dir
+        named = re.search(r"_lambda_([0-9.eE+-]+)$", os.path.normpath(model_dir))
+        return model_dir, float(named.group(1)) if named else None
     df = pd.read_csv(csv)
     best_lambda = df["lambdas"].iloc[int(np.argmax(df["test MSE"].to_numpy()))]
     # folders are named with the full-precision lambda; csv values may be rounded
@@ -52,7 +55,7 @@ def find_best_checkpoint_dir(model_dir: str) -> str:
     )
     assert len(candidates) > 0, f"no model folders found in {model_dir}"
     lams = [float(c.split("_lambda_")[-1]) for c in candidates]
-    return candidates[int(np.argmin(np.abs(np.array(lams) - best_lambda)))],best_lambda
+    return candidates[int(np.argmin(np.abs(np.array(lams) - best_lambda)))], float(best_lambda)
 
 
 def resolve_model_path(model_path: str = "", fallback_dir: str = "") -> str:
@@ -74,11 +77,14 @@ def resolve_model_path(model_path: str = "", fallback_dir: str = "") -> str:
 
 
 def load_best_model(model_dir: str, device: str = "cuda"):
-    """loads the best cross-validated model from `model_dir` (see `find_best_checkpoint_dir`)"""
-    path,best_lam = find_best_checkpoint_dir(model_dir)
+    """
+    loads the best cross-validated model from `model_dir`. Returns (model, lambda); see
+    `find_best_checkpoint_dir`
+    """
+    path, best_lam = find_best_checkpoint_dir(model_dir)
     model, *_ = load_model(path, device=device)
     model.eval()
-    return model,best_lam
+    return model, best_lam
 
 
 def embed_vocalizations(

@@ -332,7 +332,7 @@ def run(
     def compute_targets(reg):
         if reg == "ouro":
             assert model_path, "--model-path is required for --regressor ouro / residuals"
-            model = load_best_model(resolve_model_path(model_path), device=device)
+            model, _ = load_best_model(resolve_model_path(model_path), device=device)
             out = ouro_targets(rec, designs, model, win_length, model_smooth, spike_smooth, max_len_t)
             del model
             torch.cuda.empty_cache()
