@@ -1,0 +1,517 @@
+"""
+How the syllables of one juvenile zebra finch (org545) change over weeks of learning (plan item B1, Fig 4 A-C).
+
+    python -m analysis_scripts.juvenile_learning analyze --data-dir FOLDER_WITH_PKLS --save-dir NEW_FOLDER
+
+Input: syl_<syllable>_omegas_gammas_5ms_smooth.pkl for each syllable: 'omega' and 'gamma', one array (renditions x time, in
+order of time) per day, and 'days' (YYYYMMDD). No model or GPU is needed.
+
+    verify   recomputes one day from the audio (GPU) and compares it to the saved file: are the values those of this model, are
+             renditions in order of time, and which hours of the day do they cover?      -> SAVE/verify_<syllable>_<day>.json
+    analyze  the four analyses below, for all syllables                                   -> SAVE/*.csv, *.svg
+
+All are about whole trajectories: omega and gamma at 100 times from onset to offset, each latent divided by its SD across
+renditions of a day (one number per syllable). There is one test per syllable; results per time point are corrected for all
+time points and both latents. p values per syllable are also given corrected (Holm) for the number of syllables.
+
+Noise
+-----
+The independent unit is the day: songs differ from day to day for reasons other than learning, and neighbouring days are
+alike. Noise is what is left of the daily means after a smooth curve (natural spline, `df`) is fit at every time point. All p
+values are from simulated noise with the same covariance across the trajectory, and a correlation between days (`rho`) that is
+estimated from it, both corrected for the part of the noise that the curve takes up. Slow drift that lasts more than several
+days cannot be told from learning.
+With df = 5 the curve cannot follow large changes within less than about a week. They then count as noise: `rho` is high, and
+effects are missed rather than made up. If there is a warning about this, compare --df 7 and 9 (more false positives if days
+really are that alike).
+
+1. Onset: when does each part start to change? (moving average)
+    EWMA control chart. The exponential moving average over renditions starts at the mean of the first `n_baseline` days and is
+    read at the end of each later day. Onset is the first of `run` days in a row outside the limits, on the same side. Limits:
+    exceeded anywhere in 5% of simulations without learning. The average lags behind the song, so the order of onsets
+    means more than their dates.
+2. Is learning linear? (daily means)
+    trajectory(time, day) = a(time) + b(time) * day, compared to the smooth curve at every time point; summed over the
+    trajectory. `linear_share`: the part of the smooth change that the lines explain, corrected for noise.
+3. Does it turn back? (daily means)
+    D1 = middle - early and D2 = late - middle, for three equally spaced periods of `n_period` days.
+    continuation = D1.D2 / D1.D1, over the whole trajectory: 1 is linear, 0 levels off, -1 returns completely. The noise of
+    the middle period is in both and would look like a return; its expected contribution is subtracted. p_return is against
+    levelling off, the closest case without a return. Not computed if D1 is no larger than noise.
+4. Within a day, and overnight (first and last `n` renditions, as in muscimol_analysis.py)
+    within = last - first of a day; overnight = first of a day - last of the day before.
+    progress: the part along the direction of learning around that day (mean of 2-4 days later minus 2-4 days earlier, so none of
+    the songs it is applied to), tested against 0 across days.
+    night_continuation: as in 3, with D1 within a day and D2 the night after: 0 the night keeps the change, -1 undoes it.
+    A daily rhythm (e.g. warming up every morning) also gives -1, but no progress.
+    This needs first and last renditions that are from the morning and evening: see the warning about capped days, and `verify`.
+
+Duration and loudness are not in the saved files, so changes in them are not controlled for.
+"""
+
+import datetime
+import glob
+import json
+import os
+import pickle
+import re
+
+import fire
+import numpy as np
+import pandas as pd
+from scipy.signal import lfilter
+from scipy.stats import spearmanr
+
+from analysis_scripts.common import embed_vocalizations, format_axis, load_best_model, plt, resolve_model_path
+from analysis_scripts.marmoset_decoding import holm
+from analysis_scripts.muscimol_analysis import _Mean, _size, sign_flip
+from data.load_data import _read_wav, _to_float
+
+N_POINTS = 100
+LATENTS = ("omega", "gamma")
+OMEGA, GAMMA, INK, GRID = "#2a78d6", "#1baf7a", "#52514e", "#a3a29c"
+FILE = "syl_{}_omegas_gammas_5ms_smooth.pkl"
+
+
+# ---- data
+
+
+def _shrink(x):
+    """renditions x time -> renditions x N_POINTS"""
+    n = x.shape[1]
+    if n % N_POINTS == 0:
+        return x.reshape(len(x), N_POINTS, -1).mean(2)
+    old, new = np.linspace(0, 1, n), np.linspace(0, 1, N_POINTS)
+    return np.stack([np.interp(new, old, row) for row in x])
+
+
+def _read(path, hatch_date):
+    """ages (dph), and a list of arrays (renditions x latents x time), one for each day"""
+    with open(path, "rb") as f:
+        d = pickle.load(f)
+    assert len(d["omega"]) == len(d["gamma"]) == len(d["days"]), f"{path}: {len(d['omega'])} arrays for {len(d['days'])} days"
+    hatched = datetime.datetime.strptime(str(hatch_date), "%Y%m%d")
+    ages = np.array([(datetime.datetime.strptime(str(day), "%Y%m%d") - hatched).days for day in d["days"]])
+    X = [np.stack([_shrink(np.asarray(o, float)), _shrink(np.asarray(g, float))], 1) for o, g in zip(d["omega"], d["gamma"])]
+    X = [x[np.isfinite(x).all((1, 2))] for x in X]
+    order = np.argsort(ages)
+    return ages[order], [X[i] for i in order]
+
+
+# ---- daily means and their noise
+
+
+def _spline_basis(x, df):
+    """natural cubic spline with `df` columns, the first two of which are 1 and x"""
+    x = (x - x.min()) / (x.max() - x.min())
+    k = np.quantile(x, np.linspace(0, 1, df))
+    d = [(np.maximum(x - k[j], 0) ** 3 - np.maximum(x - k[-1], 0) ** 3) / (k[-1] - k[j]) for j in range(df - 1)]
+    return np.column_stack([np.ones_like(x), x, *(d[j] - d[-1] for j in range(df - 2))])
+
+
+def _hat(A):
+    q, _ = np.linalg.qr(A)
+    return q @ q.T
+
+
+class _Days:
+    """daily means (days x points; omega and gamma one after the other), their fits, and simulated noise"""
+
+    def __init__(self, ages, means, df, n_sim, rng):
+        self.ages, self.m, self.df, self.n = ages, means, df, len(ages)
+        assert self.n > 2 * df, f"{self.n} days are too few"
+        self.line, self.smooth = _hat(np.column_stack([np.ones(self.n), ages])), _hat(_spline_basis(ages, df))
+        residual = means - self.smooth @ means
+        self.rho = self._correlation(residual)
+        days = self._covariance(self.rho)
+        # the curve also takes up part of the noise: what is left has this much of its variance, summed over days
+        kept = np.trace(days - self.smooth @ days)
+        self.sd = np.sqrt((residual**2).sum(0) / kept) + 1e-12
+        u, size, time = np.linalg.svd(residual, full_matrices=False)
+        time = (size[:, None] * time / np.sqrt(kept))[size > 1e-9 * size[0]]  # time.T @ time: covariance across the trajectory
+        self.noise = np.linalg.cholesky(days) @ rng.standard_normal((n_sim, self.n, len(time))) @ time
+        # each simulation is compared to its own estimate of the noise, as the data are
+        self.sd0 = np.sqrt(((self.noise - self.smooth @ self.noise) ** 2).sum(1) / kept) + 1e-12
+
+    def _covariance(self, rho):
+        return rho ** np.abs(self.ages[:, None] - self.ages).astype(float)
+
+    def _correlation(self, residual):
+        """correlation of the noise of consecutive days: the one that gives the residuals the correlation they have"""
+        next_day = np.triu(np.abs(self.ages[:, None] - self.ages) == 1)
+        observed = ((residual @ residual.T) * next_day).sum() / (residual**2).sum()
+        left = np.eye(self.n) - self.smooth
+        grid = np.linspace(0, 0.95, 96)
+        expected = [(k * next_day).sum() / np.trace(k) for k in (left @ self._covariance(r) @ left for r in grid)]
+        return float(grid[np.argmin(np.abs(np.array(expected) - observed))])
+
+    def _squares(self, m):
+        """what is explained by the lines and by the smooth curve, and what is left: sums over days"""
+        center = m.mean(-2, keepdims=True)
+        line, smooth = self.line @ m, self.smooth @ m
+        return ((line - center) ** 2).sum(-2), ((smooth - center) ** 2).sum(-2), ((m - smooth) ** 2).sum(-2)
+
+
+def _p(null, observed):
+    """share of simulations (first axis) at least as large as observed"""
+    return (1 + (null >= observed - 1e-12).sum(0)) / (1 + len(null))
+
+
+def linearity(days):
+    """see 2. at the top"""
+    fitted = days.line @ days.m
+    line, smooth, left = days._squares(days.m)
+    line0, smooth0, left0 = days._squares(fitted + days.noise)
+    f, f0 = (smooth - line) / left, (smooth0 - line0) / left0
+    whole, whole0 = (smooth - line).sum() / left.sum(), (smooth0 - line0).sum(1) / left0.sum(1)
+    noise_line, noise_smooth, noise_left = days._squares(days.noise)
+    share = (line.sum() - noise_line.sum(1).mean()) / (smooth.sum() - noise_smooth.sum(1).mean())
+    t, t0 = np.sqrt(line / left), np.sqrt(noise_line / noise_left)
+    slope = (fitted[-1] - fitted[0]) / (days.ages[-1] - days.ages[0])
+    null_slope = ((days.line @ days.noise)[:, -1] - (days.line @ days.noise)[:, 0]) / (days.ages[-1] - days.ages[0])
+    return ({"p_not_linear": float(_p(whole0, whole)), "linear_share": float(np.clip(share, 0, 1))},
+            {"slope_per_day": slope, "slope_se": null_slope.std(0), "slope_p": _p(t0.max(1)[:, None], t[None]),
+             "not_linear_p": _p(f0.max(1)[:, None], f[None])})
+
+
+def _periods(ages, n):
+    """indices of the first n, last n, and the n days closest to the middle between them"""
+    early, late = np.arange(n), np.arange(len(ages) - n, len(ages))
+    center = (ages[early].mean() + ages[late].mean()) / 2
+    middle = np.sort(np.argsort(np.abs(ages - center), kind="stable")[:n])
+    assert middle[0] > early[-1] and middle[-1] < late[0], "periods overlap: use a smaller --n-period"
+    return early, middle, late
+
+
+def _continuation(d1, d2, n1, n2, times=1):
+    """d1.d2 / d1.d1 without the expected contribution of noise (n1, n2: simulated), counted `times` times"""
+    return ((d1 * d2).sum(-1) - times * (n1 * n2).sum(1).mean()) / ((d1**2).sum(-1) - times * (n1**2).sum(1).mean())
+
+
+def continuation(days, n_period):
+    """see 3. at the top"""
+    early, middle, late = _periods(days.ages, n_period)
+
+    def changes(m, middle=middle):
+        e, c, l = (m[..., i, :].mean(-2) for i in (early, middle, late))
+        return c - e, l - c
+
+    (d1, d2), (n1, n2) = changes(days.m), changes(days.noise)
+    p_first = float(_p(((n1 / days.sd0) ** 2).sum(1), ((d1 / days.sd) ** 2).sum()))
+    whole = {"p_early_change": p_first, "continuation": np.nan, "ci_low": np.nan, "ci_high": np.nan, "p_return": np.nan}
+    if p_first < 0.05:
+        c = _continuation(d1, d2, n1, n2)
+        again = _continuation(d1 + n1, d2 + n2, n1, n2, 2)
+        level = _continuation(d1 + n1, n2, n1, n2)
+        whole |= {"continuation": float(c), "ci_low": float(np.percentile(again, 2.5)),
+                  "ci_high": float(np.percentile(again, 97.5)), "p_return": float(_p(-level, -c))}
+    p1, p2 = (_p(np.abs(n / days.sd0).max(1)[:, None], np.abs(d / days.sd)[None]) for d, n in ((d1, n1), (d2, n2)))
+    a, b, same = p1 < 0.05, p2 < 0.05, d1 * d2 > 0
+    course = np.select([a & b & same, a & b & ~same, a, b], ["continues", "returns", "early only", "late only"], "no change")
+    whole |= {f"share_{k.replace(' ', '_')}": float((course == k).mean()) for k in ("continues", "returns", "early only", "late only")}
+    scan = []
+    for start in range(n_period, days.n - 2 * n_period + 1):
+        mid = np.arange(start, start + n_period)
+        (e1, e2), (k1, k2) = changes(days.m, mid), changes(days.noise, mid)
+        signal = (e1**2).sum() > 2 * (k1**2).sum(1).mean()
+        gap1, gap2 = days.ages[mid].mean() - days.ages[early].mean(), days.ages[late].mean() - days.ages[mid].mean()
+        scan.append({"middle_age": days.ages[mid].mean(), "continuation": _continuation(e1, e2, k1, k2) if signal else np.nan,
+                     "if_linear": gap2 / gap1})
+    return whole, {"early_change": d1, "early_se": n1.std(0), "late_change": d2, "late_se": n2.std(0), "course": course}, scan
+
+
+# ---- moving average
+
+
+def _moving_average(Z, start, alpha):
+    """exponential moving average over all renditions of a list of days, from `start` on"""
+    y, _ = lfilter([alpha], [1, alpha - 1], np.concatenate(Z), axis=0, zi=(1 - alpha) * start[None])
+    return np.split(y, np.cumsum([len(z) for z in Z])[:-1])
+
+
+def _longest(z, run):
+    """for each window of `run` days in a row (second to last axis): how far out the least extreme of them is, on one side"""
+    w = np.lib.stride_tricks.sliding_window_view(z, run, axis=-2)
+    return np.maximum(w.min(-1), (-w).min(-1))
+
+
+def onset(days, Z, alpha, n_baseline, run):
+    """see 1. at the top. Z: list of renditions x points"""
+    base = days.m[:n_baseline].mean(0)
+    average = _moving_average(Z[n_baseline:], base, alpha)
+    z = (np.stack([a[-1] for a in average]) - base) / days.sd
+    noise, keep = days.noise, (1 - alpha) ** np.array([len(x) for x in Z])
+    base0 = noise[:, :n_baseline].mean(1)
+    state, z0 = base0, []
+    for d in range(n_baseline, days.n):
+        state = keep[d] * state + (1 - keep[d]) * noise[:, d]
+        z0.append((state - base0) / days.sd0)
+    z0 = np.stack(z0, 1)
+    limit = np.percentile(_longest(z0, run).max((1, 2)), 95)
+    ages = days.ages[n_baseline:]
+
+    def first(out):  # windows x points -> age at the start of the first window that is out
+        return np.where(out.any(0), ages[out.argmax(0)], np.nan)
+
+    size, size0 = np.sqrt((z**2).mean(-1))[:, None], np.sqrt((z0**2).mean(-1))[..., None]
+    whole0 = _longest(size0, run).max((1, 2))
+    whole = _longest(size, run)
+    result = {"onset_age": float(first(whole > np.percentile(whole0, 95))[0]), "p_change": float(_p(whole0, whole.max()))}
+    return result, {"onset_age": first(_longest(z, run) > limit)}, [np.repeat(base[None], 1, 0)] + average
+
+
+# ---- within a day and overnight
+
+
+def _flip_test(x, rng, n=20000):
+    if len(x) <= 12:
+        return sign_flip(x)
+    null = np.abs(rng.choice([-1.0, 1.0], size=(n, len(x))) @ x)
+    return float(_p(null, abs(x.sum())))
+
+
+def day_and_night(days, Z, n, rng, block=5):
+    """see 4. at the top. Renditions in a row are not independent: blocks of `block` are the units of noise within a day"""
+    blocks = np.arange(n) // block
+    first = [_Mean(z[:n], blocks) if len(z) >= n else None for z in Z]
+    last = [_Mean(z[-n:], blocks) if len(z) >= n else None for z in Z]
+    apart = [len(z) >= 2 * n for z in Z]
+    rows, pairs = [], []
+    for d in range(days.n):
+        near = [[i for i in range(days.n) if 2 <= s * (days.ages[i] - days.ages[d]) <= 4] for s in (-1, 1)]
+        direction = days.m[near[1]].mean(0) - days.m[near[0]].mean(0) if all(near) else np.full(days.m.shape[1], np.nan)
+        direction = direction / np.sqrt((direction**2).mean())
+        row = {"age": days.ages[d], "n": len(Z[d])}
+        if apart[d]:
+            row |= {"within_size": _size(first[d], last[d]), "within_progress": ((last[d].mean - first[d].mean) * direction).mean()}
+        if d and first[d] and last[d - 1] and days.ages[d] - days.ages[d - 1] == 1:
+            night = first[d].mean - last[d - 1].mean
+            row |= {"overnight_size": _size(last[d - 1], first[d]), "overnight_progress": (night * direction).mean()}
+            if apart[d - 1]:
+                a, b = first[d - 1], last[d - 1]
+                within = b.mean - a.mean
+                pairs.append([(within * night + b.var).sum(), (within**2 - a.var - b.var).sum()])
+        rows.append(row)
+    table = pd.DataFrame(rows).reindex(columns=["age", "n", "within_size", "within_progress", "overnight_size", "overnight_progress"])
+    whole = {}
+    for k in ("within", "overnight"):
+        x = table[f"{k}_progress"].dropna().to_numpy()
+        whole |= {f"{k}_size": table[f"{k}_size"].mean(), f"{k}_progress": x.mean() if len(x) else np.nan,
+                  f"{k}_n_days": len(x), f"p_{k}": _flip_test(x, rng) if len(x) else np.nan}
+    if len(pairs) > 4:
+        pairs = np.array(pairs)
+        draws = pairs[rng.integers(len(pairs), size=(5000, len(pairs)))].sum(1)
+        ok = draws[:, 1] > 0
+        if pairs[:, 1].sum() > 0 and ok.mean() > 0.975:  # there is change within days to undo
+            low, high = np.percentile(draws[ok, 0] / draws[ok, 1], [2.5, 97.5])
+            whole |= {"night_continuation": pairs[:, 0].sum() / pairs[:, 1].sum(), "night_ci_low": low, "night_ci_high": high}
+    return whole, table
+
+
+# ---- all of it
+
+
+def analyze(data_dir, save_dir, syllables="A,B,C,D", hatch_date=20211221, alpha=0.001, n_baseline=5, run=3, n_period=5, n=50,
+            df=5, n_sim=2000, seed=0):
+    """see the top of this file"""
+    os.makedirs(save_dir, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    syllables = syllables.split(",") if isinstance(syllables, str) else list(syllables)
+    whole, by_time, by_day, scans, drawn = [], [], [], [], {}
+    for s in syllables:
+        ages, X = _read(os.path.join(data_dir, FILE.format(s)), hatch_date)
+        counts = np.array([len(x) for x in X])
+        assert counts.min() > 1, f"syllable {s}: a day with fewer than 2 renditions: {dict(zip(ages, counts))}"
+        capped = (counts == counts.max()).sum()
+        if capped > 2:
+            print(f"WARNING: syllable {s}: {capped} of {len(ages)} days have exactly {counts.max()} renditions, so there was a "
+                  "maximum. If these are the first of the day, the 'last' renditions are not from the evening: run `verify`")
+        if (2 - alpha) / alpha < np.median(counts):
+            print(f"WARNING: alpha {alpha} averages less than a day, but the limits for onset are for noise between days")
+        sd = np.sqrt(np.mean([x.var(0, ddof=1).mean(1) for x in X], axis=0))
+        Z = [(x / sd[:, None]).reshape(len(x), -1) for x in X]
+        days = _Days(ages, np.stack([z.mean(0) for z in Z]), df, n_sim, rng)
+        if days.rho > 0.7:
+            print(f"WARNING: syllable {s}: days are very alike even after the smooth curve (rho {days.rho:.2f}). Learning may be more "
+                  "abrupt than the curve can follow, and is then missed: compare --df 7 and 9")
+        started, onset_t, average = onset(days, Z, alpha, n_baseline, run)
+        linear, linear_t = linearity(days)
+        cont, cont_t, scan = continuation(days, n_period)
+        daily, table = day_and_night(days, Z, n, rng)
+        whole.append({"syllable": s, "n_days": len(ages), "n_renditions": int(counts.sum()), "rho": days.rho, **started, **linear, **cont, **daily})
+        by_time.append(pd.DataFrame({"syllable": s, "latent": np.repeat(LATENTS, N_POINTS),
+                                     "time": np.tile(np.linspace(0, 1, N_POINTS), 2), "sd": np.repeat(sd, N_POINTS),
+                                     **onset_t, **linear_t, **cont_t}))
+        by_day.append(table.assign(syllable=s))
+        scans.append(pd.DataFrame(scan).assign(syllable=s))
+        every = max(1, int(counts.sum()) // 150)
+        steps = np.concatenate([np.column_stack([np.full(len(a), age), a]) for age, a in zip(ages[n_baseline - 1:], average)])
+        drawn[s] = steps[::every, 0], steps[::every, 1:].reshape(-1, 2, N_POINTS) * sd[:, None]
+    whole, by_time, by_day, scans = pd.DataFrame(whole), *(pd.concat(t, ignore_index=True) for t in (by_time, by_day, scans))
+    for p in ("p_change", "p_not_linear", "p_return", "p_within", "p_overnight"):
+        ok = whole[p].notna()
+        whole.loc[ok, p + "_holm"] = holm(whole.loc[ok, p])
+    for name, t in (("syllables", whole), ("by_time", by_time), ("day_and_night", by_day), ("continuation_by_middle", scans)):
+        t.to_csv(os.path.join(save_dir, name + ".csv"), index=False)
+    print(whole.set_index("syllable").T.to_string(float_format=lambda v: f"{v:.3g}"))
+    _plot_learning(drawn, by_time, whole, os.path.join(save_dir, "learning.svg"))
+    _plot_return(by_time, whole, os.path.join(save_dir, "continuation.svg"))
+    _plot_day_night(by_day, whole, os.path.join(save_dir, "day_and_night.svg"))
+
+
+# ---- is the saved file what we think it is?
+
+
+def _start_time(path):
+    """hours since midnight, from ..._<month>_<day>_<hour>_<minute>_<second>.wav"""
+    t = re.search(r"_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\D*$", os.path.basename(path))
+    assert t, f"no recording time in the name of {path}"
+    return int(t.group(3)) + int(t.group(4)) / 60 + int(t.group(5)) / 3600
+
+
+def verify(data_dir, save_dir, bird_dir, model_path, syllable="A", day=20220310, padding=0.2, smooth_len=0.005, device="cuda"):
+    """
+    recomputes all renditions of one day, and finds each saved rendition among them
+    bird_dir: with data/<day>/denoised/*.wav and labeled_syllables/<day>/denoised_segments_syllables<syllable>/*.txt
+    padding, smooth_len: as when the files were made
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    with open(os.path.join(data_dir, FILE.format(syllable)), "rb") as f:
+        d = pickle.load(f)
+    i = [int(x) for x in d["days"]].index(int(day))
+    saved = np.stack([_shrink(np.asarray(d[k][i], float)) for k in LATENTS], 1)
+    audio, hours = [], []
+    for wav in sorted(glob.glob(os.path.join(bird_dir, "data", str(day), "denoised", "*.wav")), key=_start_time):
+        segments = os.path.join(bird_dir, "labeled_syllables", str(day), f"denoised_segments_syllables{syllable}",
+                                os.path.basename(wav)[:-4] + ".txt")
+        if not os.path.isfile(segments) or not os.path.getsize(segments):
+            continue
+        sr, y = _read_wav(wav)
+        pad = int(round(padding * sr))
+        for on, off in np.loadtxt(segments, usecols=(0, 1), ndmin=2):
+            a, b = int(round(on * sr)) - pad, int(round(off * sr)) + pad
+            if a >= 0 and b <= len(y) and off - on > 0.05:
+                audio.append(_to_float(y[a:b])[None, :, None])
+                hours.append(_start_time(wav) + on / 3600)
+    assert audio, "found no renditions: check --bird-dir, --syllable and --day"
+    model, _ = load_best_model(resolve_model_path(model_path), device=device)
+    computed = embed_vocalizations(model, audio, sr, smooth_len_s=smooth_len)
+    new = np.stack([np.concatenate([_shrink(np.interp(np.linspace(0, 1, 200), np.linspace(0, 1, len(x) - 2 * pad), x[pad:-pad])[None])
+                                    for x in latent]) for latent in computed], 1)
+    hours, sd = np.array(hours), new.std(0).mean(1)[:, None]
+    a, b = ((x / sd).reshape(len(x), -1) for x in (saved, new))
+    distance = np.sqrt(np.maximum((a**2).mean(1)[:, None] + (b**2).mean(1) - 2 * a @ b.T / a.shape[1], 0))
+    match, error = distance.argmin(1), distance.min(1)
+    found = error < 0.1
+    result = {"n_saved": len(saved), "n_in_recordings": len(new), "share_of_saved_found": float(found.mean()),
+              "median_error_sd": float(np.median(error)),
+              "corr_of_daily_means": {k: float(np.corrcoef(saved[:, j].mean(0), new[:, j].mean(0))[0, 1]) for j, k in enumerate(LATENTS)},
+              "hours_in_recordings": [float(hours.min()), float(hours.max())]}
+    if found.sum() > 2:
+        result |= {"order_vs_time": float(spearmanr(np.flatnonzero(found), hours[match[found]])[0]),
+                   "hours_saved": [float(hours[match[found]].min()), float(hours[match[found]].max())]}
+    with open(os.path.join(save_dir, f"verify_{syllable}_{day}.json"), "w") as f:
+        json.dump(result, f, indent=2)
+    print(json.dumps(result, indent=2))
+    print("same model and settings:", "yes" if found.mean() > 0.95 else "NO, or not all: saved renditions are not reproduced")
+    if found.sum() > 2:
+        print("in order of time:", "yes" if result["order_vs_time"] > 0.99 else "NO")
+        print("whole day covered:", "yes" if result["hours_saved"][1] > hours.max() - 1 else "NO: ignore within-day and overnight results")
+
+
+# ---- figures
+
+
+def _bars(ax, time, where, color, height):
+    """a bar above the axis for the time points in `where`"""
+    ax.plot(time, np.where(where, height, np.nan), color=color, lw=3, transform=ax.get_xaxis_transform(), clip_on=False,
+            solid_capstyle="butt")
+
+
+def _save(fig, path):
+    fig.savefig(path, transparent=True, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _latent_legend(fig):
+    handles = [plt.Line2D([], [], color=c, lw=2, label=rf"$\{k}$") for k, c in zip(LATENTS, (OMEGA, GAMMA))]
+    fig.legend(handles=handles, frameon=False, ncols=2, loc="outside upper right", fontsize=10)
+
+
+def _plot_learning(drawn, by_time, whole, path):
+    """moving averages (as in the draft), onset and slope across the syllable"""
+    fig, axs = plt.subplots(len(drawn), 3, figsize=(12, 2.9 * len(drawn) + 0.5), squeeze=False, layout="constrained")
+    ages = np.concatenate([a for a, _ in drawn.values()])
+    norm = plt.Normalize(ages.min(), ages.max())
+    for row, (s, (age, average)) in zip(axs, drawn.items()):
+        for a, (o, g) in zip(age, average):
+            row[0].plot(o, g, color=plt.cm.plasma(norm(a)), alpha=0.35, lw=1, rasterized=True)
+        format_axis(row[0], title=f"Syllable {s}", xlabel=r"$\omega$", ylabel=r"$\gamma$")
+        w = whole.set_index("syllable").loc[s]
+        for k, (latent, color) in enumerate(zip(LATENTS, (OMEGA, GAMMA))):
+            t = by_time[(by_time.syllable == s) & (by_time.latent == latent)]
+            row[1].plot(t.time, t.onset_age, ".", color=color, ms=7)
+            row[2].plot(t.time, t.slope_per_day, color=color, lw=2)
+            row[2].fill_between(t.time, t.slope_per_day - t.slope_se, t.slope_per_day + t.slope_se, color=color, alpha=0.2, lw=0)
+            _bars(row[2], t.time, t.slope_p < 0.05, color, 1.02 + 0.04 * k)
+        if np.isfinite(w.onset_age):
+            row[1].axhline(w.onset_age, color=GRID, lw=1, ls="--", zorder=0)
+        row[1].set_ylim(ages.min(), ages.max() + 1)
+        row[2].axhline(0, color=GRID, lw=0.8, ls=":")
+        format_axis(row[1], xlabel="Time in syllable", ylabel="Onset of change (dph)")
+        format_axis(row[2], xlabel="Time in syllable", ylabel="Linear change (SD / day)")
+        row[2].set_title(f"{w.linear_share:.0%} linear, p = {w.p_not_linear:.2g}", fontsize=10, pad=15)
+        for ax in row[1:]:
+            ax.set_xlim(0, 1)
+    fig.colorbar(plt.cm.ScalarMappable(norm, "plasma"), ax=axs[:, 0], label="Age (dph)", location="left", shrink=0.5)
+    _latent_legend(fig)
+    _save(fig, path)
+
+
+def _plot_return(by_time, whole, path):
+    """early and late change across the syllable; shaded where the late change takes back the early one"""
+    early, late = "#eb6834", "#4a3aa7"
+    fig, axs = plt.subplots(len(whole), 2, figsize=(9, 2.3 * len(whole) + 0.5), squeeze=False, sharex=True, layout="constrained")
+    for row, (_, w) in zip(axs, whole.iterrows()):
+        for ax, latent in zip(row, LATENTS):
+            t = by_time[(by_time.syllable == w.syllable) & (by_time.latent == latent)]
+            ax.axhline(0, color=GRID, lw=0.8, ls=":")
+            for k, color in (("early", early), ("late", late)):
+                y, se = t[f"{k}_change"], t[f"{k}_se"]
+                ax.plot(t.time, y, color=color, lw=2)
+                ax.fill_between(t.time, y - se, y + se, color=color, alpha=0.2, lw=0)
+            ax.fill_between(t.time, 0, 1, where=t.course == "returns", color=GRID, alpha=0.3, lw=0, transform=ax.get_xaxis_transform())
+            format_axis(ax, title=rf"$\{latent}$" if w.name == 0 else "", ylabel=f"Syllable {w.syllable}\nchange (SD)" if latent == "omega" else "")
+            ax.set_xlim(0, 1)
+        if np.isfinite(w.continuation):
+            row[1].text(1.02, 0.5, f"continuation\n{w.continuation:.2f} [{w.ci_low:.2f}, {w.ci_high:.2f}]\np(return) = {w.p_return:.2g}",
+                        transform=row[1].transAxes, va="center", fontsize=9, color=INK)
+    for ax in axs[-1]:
+        ax.set_xlabel("Time in syllable")
+    handles = [plt.Line2D([], [], color=c, lw=2, label=l) for c, l in ((early, "Early to middle"), (late, "Middle to late"))]
+    fig.legend(handles=[*handles, plt.Rectangle((0, 0), 1, 1, color=GRID, alpha=0.3, lw=0, label="Returns")], frameon=False, ncols=3,
+               loc="outside upper center", fontsize=9)
+    _save(fig, path)
+
+
+def _plot_day_night(by_day, whole, path):
+    day, night = "#eda100", "#4a3aa7"
+    fig, axs = plt.subplots(1, len(whole), figsize=(3.1 * len(whole) + 0.5, 3.4), squeeze=False, sharey=True, layout="constrained")
+    for ax, (_, w) in zip(axs[0], whole.iterrows()):
+        t = by_day[by_day.syllable == w.syllable]
+        ax.axhline(0, color=GRID, lw=0.8, ls=":")
+        for k, color in (("within", day), ("overnight", night)):
+            ax.plot(t.age, t[f"{k}_progress"], "o", color=color, ms=6, mec="white", mew=0.8)
+            ax.axhline(w[f"{k}_progress"], color=color, lw=2)
+        format_axis(ax, title=f"Syllable {w.syllable}", xlabel="Age (dph)", ylabel="Change along learning\ndirection (SD)" if ax is axs[0, 0] else "")
+        ax.text(0.02, 0.98, f"p = {w.p_within:.2g} (day), {w.p_overnight:.2g} (night)", transform=ax.transAxes, va="top", fontsize=8, color=INK)
+    values = by_day[["within_progress", "overnight_progress"]].to_numpy()
+    low, high = min(np.nanmin(values), 0), max(np.nanmax(values), 0)
+    axs[0, 0].set_ylim(low - 0.06 * (high - low), high + 0.16 * (high - low))
+    handles = [plt.Line2D([], [], color=c, lw=2, marker="o", mec="white", label=l) for c, l in ((day, "Within day"), (night, "Overnight"))]
+    fig.legend(handles=handles, frameon=False, ncols=2, loc="outside upper right", fontsize=9)
+    _save(fig, path)
+
+
+if __name__ == "__main__":
+    fire.Fire({"analyze": analyze, "verify": verify})
