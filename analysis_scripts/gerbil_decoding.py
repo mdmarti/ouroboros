@@ -10,6 +10,10 @@ more than pitch, call length or the recording setup? (Plan items G1-G4 and G6.)
     decode     family decoding from every representation, with statistics    -> SAVE/decode_<group-by>/
     run        all of the above
 
+    properties what omega, gamma and the weights measure, without using families (G4): how much of each is explained by
+               pitch, amplitude and spectral shape. Needs only `sessions` and `embed`   -> SAVE/properties/
+               (see latent_properties.py)
+
     python -m analysis_scripts.gerbil_decoding run --audio-dir SANES/double_denoised --seg-dir SANES \
         --metadata SANES/vocalization_df.csv --model-path MODELS/gerbil_12_19_25 --save-dir SAVE
 
@@ -69,6 +73,7 @@ from analysis_scripts.group_decoding import (
     MOD_WIN, background_next_to, baseline_features, call_features, embed_calls, evaluate, load_frames,
     parse_representations, pitch_agreement, save_results, sound_length,
 )
+from analysis_scripts.latent_properties import explain_latents
 from data.load_data import _read_wav
 
 
@@ -216,6 +221,14 @@ def decode(save_dir, group_by="day", representations="", n_dims=10, max_folds=5,
                    "decoding": json.loads(df.to_json(orient="records"))}, f, indent=2)
 
 
+def properties(save_dir, n_shifts=200, seed=0):
+    """see `latent_properties.explain_latents`; recordings are what is held out"""
+    calls = pd.read_csv(os.path.join(save_dir, "calls.csv"))
+    calls["chunk"] = calls.session
+    trajs, _ = load_frames(calls, save_dir)
+    explain_latents(trajs, calls.session.to_numpy(), os.path.join(save_dir, "properties"), n_shifts, seed)
+
+
 def run(audio_dir, seg_dir, metadata, model_path, save_dir, audio_id="_cleaned.wav", background_audio_dir="",
         group_by="day", device="cuda", n_jobs=4, n_perm=500):
     """every step with default settings; steps already done in `save_dir` are not repeated, except the decoding"""
@@ -228,4 +241,5 @@ def run(audio_dir, seg_dir, metadata, model_path, save_dir, audio_id="_cleaned.w
 
 
 if __name__ == "__main__":
-    fire.Fire({"run": run, "sessions": sessions, "embed": embed, "baselines": baselines, "decode": decode})
+    fire.Fire({"run": run, "sessions": sessions, "embed": embed, "baselines": baselines, "decode": decode,
+               "properties": properties})

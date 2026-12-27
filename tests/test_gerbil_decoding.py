@@ -41,7 +41,7 @@ def test_pitch_ridge_follows_an_ultrasonic_sweep():
     f = 20000 + 100000 * t
     x = np.sin(2 * np.pi * np.cumsum(f) / sr) + 0.05 * np.random.default_rng(0).standard_normal(len(t))
     centers = np.arange(500, len(t) - 500, 125)
-    pitch, _ = gd.pitch_ridge(x, centers, sr, 500, 60000)
+    pitch, *_ = gd.pitch_ridge(x, centers, sr, 500, 60000)
     np.testing.assert_allclose(pitch, f[centers], rtol=0.01)
 
 

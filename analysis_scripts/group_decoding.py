@@ -60,7 +60,8 @@ def background_next_to(on, off, onsets, offsets, file_len, margin=0.02, min_len=
 
 def pitch_ridge(audio, centers, sr, min_freq, max_freq, max_jump_hz=2500.0, penalty=0.8):
     """
-    dominant frequency (Hz) and power around each sample in `centers`: the path through the spectrogram that
+    dominant frequency (Hz), power, and log spectral flatness (0 for white noise, very negative for a pure tone) around
+    each sample in `centers`. The frequency is the path through the spectrogram that
     maximizes summed log power minus `penalty` per kHz jumped between frames (Viterbi), refined between bins
     """
     win = int(round(WIN_S * sr))
@@ -93,7 +94,9 @@ def pitch_ridge(audio, centers, sr, min_freq, max_freq, max_jump_hz=2500.0, pena
     lo, mid, hi = (logp[np.arange(T), inner + d] for d in (-1, 0, 1))
     curve = lo - 2 * mid + hi
     shift = np.where(curve < 0, 0.5 * (lo - hi) / np.where(curve < 0, curve, -1), 0).clip(-0.5, 0.5)
-    return freqs[band[path]] + np.where(inner == path, shift, 0) * df, power[:, band].sum(1)
+    pitch = freqs[band[path]] + np.where(inner == path, shift, 0) * df
+    total = power[:, band].sum(1)
+    return pitch, total, logp.mean(1) - np.log(total / B + 1e-20)
 
 
 def frame_average(x, centers, sr):
@@ -121,6 +124,7 @@ def _trajectories(model, audio, onset, offset, sr, context, max_len_t):
         funcs = torch.cat([omega[0], gamma[0], weights[0].flatten(1)], dim=1)
         funcs = frame_average(funcs, centers, sr)
     out = {"omega": funcs[:, 0] / (2 * np.pi * model.tau), "gamma": funcs[:, 1], "weights": funcs[:, 2:]}
+    out["tau"] = model.tau
     segment = x[first : first + n * hop]
     out["rms"], out["peak"] = float(segment.std()), float(np.abs(segment).max())
     return out, x, centers
@@ -147,8 +151,8 @@ def embed_calls(calls, save_dir, model_path, min_freq, max_freq, voiced_db=25.0,
         for r in rows.itertuples():
             sr, audio = _read_wav(r.audio_file)
             traj, x, centers = _trajectories(model, audio, r.onset, r.offset, sr, context, max_len_t)
-            traj["pitch"], power = pitch_ridge(x, centers, sr, min_freq, min(max_freq, 0.48 * sr))
-            traj["voiced"] = power > power.max() * 10 ** (-voiced_db / 10)
+            traj["pitch"], traj["power"], traj["flatness"] = pitch_ridge(x, centers, sr, min_freq, min(max_freq, 0.48 * sr))
+            traj["voiced"] = traj["power"] > traj["power"].max() * 10 ** (-voiced_db / 10)
             out["calls"].append(traj)
             bg = None
             if not np.isnan(r.bg_onset):
