@@ -363,10 +363,16 @@ def analyze(data_dir, save_dir, syllables="A,B,C,D", hatch_date=20211221, alpha=
 
 
 def _start_time(path):
-    """hours since midnight, from ..._<month>_<day>_<hour>_<minute>_<second>.wav"""
-    t = re.search(r"_(\d+)_(\d+)_(\d+)_(\d+)_(\d+)\D*$", os.path.basename(path))
+    """
+    hours since midnight, from the file name: ..._<yearmonthday>_<hourminutesecond>..., e.g. recording_20220310_163043nrd.wav, or
+    ..._<month>_<day>_<hour>_<minute>_<second>
+    """
+    name = os.path.basename(path)
+    t = re.search(r"(?<!\d)\d{8}_(\d\d)(\d\d)(\d\d)(?!\d)", name) or re.search(r"_\d+_\d+_(\d+)_(\d+)_(\d+)\D*$", name)
     assert t, f"no recording time in the name of {path}"
-    return int(t.group(3)) + int(t.group(4)) / 60 + int(t.group(5)) / 3600
+    hour, minute, second = map(int, t.groups())
+    assert hour < 24 and minute < 60 and second < 60, f"not a time of day in the name of {path}"
+    return hour + minute / 60 + second / 3600
 
 
 def verify(data_dir, save_dir, bird_dir, model_path, syllable="A", day=20220310, padding=0.2, smooth_len=0.005, device="cuda"):

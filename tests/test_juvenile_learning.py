@@ -124,7 +124,17 @@ def test_end_to_end(tmp_path, capsys):
     assert {f.name for f in (tmp_path / "out").glob("*.svg")} == {"learning.svg", "continuation.svg", "day_and_night.svg"}
 
 
-def test_verify(tmp_path, make_model):
+def test_start_time():
+    assert jl._start_time("/x_1_2_3_4_5/recording_20220310_163043nrd.wav") == pytest.approx(16 + 30 / 60 + 43 / 3600)
+    assert jl._start_time("recording_20220310_090507.wav") == pytest.approx(9 + 5 / 60 + 7 / 3600)
+    assert jl._start_time("org545_1_3_10_9_5_7.wav") == pytest.approx(9 + 5 / 60 + 7 / 3600)
+    for name in ("recording_20220310.wav", "recording_20220310_993043.wav"):
+        with pytest.raises(AssertionError, match="time"):
+            jl._start_time(name)
+
+
+@pytest.mark.parametrize("name", ["recording_20220310_{:02d}0507nrd", "org545_1_3_10_{}_5_7"])
+def test_verify(tmp_path, make_model, name):
     sr, rng, model = 20000, np.random.default_rng(0), make_model(tau=1 / 20000, n_layers=1)
     (tmp_path / "model").mkdir()
     save_model(model, torch.optim.Adam(model.parameters()), str(tmp_path / "model" / "checkpoint_1.tar"),
@@ -139,8 +149,8 @@ def test_verify(tmp_path, make_model):
             a, b = int(on * sr), int(off * sr)
             y[a:b] += 0.3 * np.sin(2 * np.pi * rng.uniform(1000, 4000) * np.arange(b - a) / sr)
         y = (y * 32767).astype(np.int16)
-        wavfile.write(wavs / f"org545_1_3_10_{hour}_5_7.wav", sr, y)
-        np.savetxt(segments / f"org545_1_3_10_{hour}_5_7.txt", onoffs)
+        wavfile.write(wavs / (name.format(hour) + ".wav"), sr, y)
+        np.savetxt(segments / (name.format(hour) + ".txt"), onoffs)
         audio += [(y[int(on * sr) - 4000 : int(off * sr) + 4000] / 32768)[None, :, None] for on, off in onoffs]
     out = embed_vocalizations(model, audio, sr, smooth_len_s=0.005)
     omega, gamma = (np.stack([np.interp(np.linspace(0, 1, 200), np.linspace(0, 1, len(x) - 8000), x[4000:-4000]) for x in v]) for v in out)
