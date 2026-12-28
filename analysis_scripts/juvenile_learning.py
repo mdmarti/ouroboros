@@ -6,6 +6,9 @@ How the syllables of one juvenile zebra finch (org545) change over weeks of lear
 Input: syl_<syllable>_omegas_gammas_5ms_smooth.pkl for each syllable: 'omega' and 'gamma', one array (renditions x time, in
 order of time) per day, and 'days' (YYYYMMDD). No model or GPU is needed.
 
+    embed    omega and gamma of all renditions from the audio (GPU), in order of time, from onset to offset. Use this rather than the
+             files made by the notebook: in those, renditions are as long as the longest one in the recording, so that shorter ones
+             include what comes after them  -> SAVE/syl_*.pkl; then `analyze --data-dir SAVE`
     verify   recomputes one day from the audio (GPU) and compares it to the saved file: are the values those of this model, are
              renditions in order of time, and which hours of the day do they cover?      -> SAVE/verify_<syllable>_<day>.json
     analyze  the four analyses below, for all syllables                                   -> SAVE/*.csv, *.svg
@@ -375,9 +378,97 @@ def _start_time(path):
     return hour + minute / 60 + second / 3600
 
 
+def _cut(bird_dir, day, syllable, padding, extend=False):
+    """
+    one item per recording with this syllable, in order of time: sampling rate, audio, start (hours), and a table of onset, offset and
+    samples of context available before and after (at most `padding` s)
+    extend: every offset is moved so that all renditions in a recording are as long as the longest one
+    """
+    for wav in sorted(glob.glob(os.path.join(bird_dir, "data", str(day), "denoised", "*.wav")), key=_start_time):
+        segments = os.path.join(bird_dir, "labeled_syllables", str(day), f"denoised_segments_syllables{syllable}",
+                                os.path.basename(wav)[:-4] + ".txt")
+        if not os.path.isfile(segments) or not os.path.getsize(segments):
+            continue
+        onoffs = np.loadtxt(segments, usecols=(0, 1), ndmin=2)
+        if not len(onoffs):
+            continue
+        onoffs = onoffs[np.argsort(onoffs[:, 0])]
+        if extend:
+            onoffs[:, 1] = onoffs[:, 0] + (onoffs[:, 1] - onoffs[:, 0]).max()
+        sr, y = _read_wav(wav)
+        pad, rows = int(round(padding * sr)), []
+        for on, off in onoffs:
+            a, b = int(round(on * sr)), int(round(off * sr))
+            if a >= 0 and b <= len(y) and off - on > 0.05:
+                rows.append((a, b, min(pad, a), min(pad, len(y) - b)))
+        if rows:
+            yield sr, y, _start_time(wav), rows
+
+
+def _latents(model, bird_dir, day, syllable, padding, smooth_len, extend=False, batch=256):
+    """renditions x latents x 200, and their time of day (hours), duration (s), and loudness (dB)"""
+    X, info, audio, cut = [], [], [], []
+
+    def flush():
+        for o, g, (left, right) in zip(*embed_vocalizations(model, audio, sr, smooth_len_s=smooth_len), cut):
+            grid = np.linspace(0, 1, 200)
+            X.append([np.interp(grid, np.linspace(0, 1, len(x) - left - right), x[left : len(x) - right]) for x in (o, g)])
+        audio.clear(), cut.clear()
+
+    for sr, y, start, rows in _cut(bird_dir, day, syllable, padding, extend):
+        for a, b, left, right in rows:
+            audio.append(_to_float(y[a - left : b + right])[None, :, None])
+            cut.append((left, right))
+            rms = np.sqrt(np.mean(_to_float(y[a:b]).astype(float) ** 2))
+            info.append((start + a / sr / 3600, (b - a) / sr, 20 * np.log10(rms + 1e-12)))
+            if len(audio) == batch:
+                flush()
+    if audio:
+        flush()
+    return np.array(X), np.array(info)
+
+
+def embed(save_dir, bird_dir, model_path, syllables="A,B,C,D", padding=0.2, smooth_len=0.005, device="cuda"):
+    """
+    omega and gamma of every rendition on every day, in order of time, from onset to offset, in files that `analyze` reads
+    (--data-dir SAVE). Finished days are not redone
+    """
+    syllables = syllables.split(",") if isinstance(syllables, str) else list(syllables)
+    os.makedirs(os.path.join(save_dir, "days"), exist_ok=True)
+    days = sorted(int(d) for d in os.listdir(os.path.join(bird_dir, "data")) if re.fullmatch(r"2\d{7}", d))
+    assert days, f"no folders named YYYYMMDD in {os.path.join(bird_dir, 'data')}"
+    settings = {"bird_dir": bird_dir, "model_path": model_path, "padding": padding, "smooth_len": smooth_len}
+    settings_path = os.path.join(save_dir, "embed_settings.json")
+    if os.path.isfile(settings_path):
+        assert json.load(open(settings_path)) == settings, f"{save_dir} was made with other settings; use a new folder"
+    with open(settings_path, "w") as f:
+        json.dump(settings, f, indent=2)
+    model, _ = load_best_model(resolve_model_path(model_path), device=device)
+    for s in syllables:
+        out = {k: [] for k in ("omega", "gamma", "days", "hours", "duration", "loudness")}
+        for day in days:
+            path = os.path.join(save_dir, "days", f"{s}_{day}.npz")
+            if not os.path.isfile(path):
+                X, info = _latents(model, bird_dir, day, s, padding, smooth_len)
+                np.savez(path + ".tmp.npz", X=X, info=info)
+                os.replace(path + ".tmp.npz", path)
+            with np.load(path) as z:
+                X, info = z["X"], z["info"]
+            if len(X):
+                for k, v in zip(out, (X[:, 0], X[:, 1], day, *info.T)):
+                    out[k].append(v)
+        assert out["days"], f"no renditions of syllable {s} in {bird_dir}"
+        with open(os.path.join(save_dir, FILE.format(s)), "wb") as f:
+            pickle.dump(out, f)
+        n, first, last = (np.array([g(h) for h in out["hours"]]) for g in (len, np.min, np.max))
+        print(f"syllable {s}: {len(n)} days, {n.sum()} renditions ({n.min()}-{n.max()} a day), from {np.median(first):.1f} to "
+              f"{np.median(last):.1f} h (median)")
+
+
 def verify(data_dir, save_dir, bird_dir, model_path, syllable="A", day=20220310, padding=0.2, smooth_len=0.005, device="cuda"):
     """
-    recomputes all renditions of one day, and finds each saved rendition among them
+    recomputes all renditions of one day, and finds each saved rendition among them. Twice: cut from onset to offset, and as the
+    loader did until May 2026 (all renditions in a recording as long as the longest one)
     bird_dir: with data/<day>/denoised/*.wav and labeled_syllables/<day>/denoised_segments_syllables<syllable>/*.txt
     padding, smooth_len: as when the files were made
     """
@@ -386,43 +477,37 @@ def verify(data_dir, save_dir, bird_dir, model_path, syllable="A", day=20220310,
         d = pickle.load(f)
     i = [int(x) for x in d["days"]].index(int(day))
     saved = np.stack([_shrink(np.asarray(d[k][i], float)) for k in LATENTS], 1)
-    audio, hours = [], []
-    for wav in sorted(glob.glob(os.path.join(bird_dir, "data", str(day), "denoised", "*.wav")), key=_start_time):
-        segments = os.path.join(bird_dir, "labeled_syllables", str(day), f"denoised_segments_syllables{syllable}",
-                                os.path.basename(wav)[:-4] + ".txt")
-        if not os.path.isfile(segments) or not os.path.getsize(segments):
-            continue
-        sr, y = _read_wav(wav)
-        pad = int(round(padding * sr))
-        for on, off in np.loadtxt(segments, usecols=(0, 1), ndmin=2):
-            a, b = int(round(on * sr)) - pad, int(round(off * sr)) + pad
-            if a >= 0 and b <= len(y) and off - on > 0.05:
-                audio.append(_to_float(y[a:b])[None, :, None])
-                hours.append(_start_time(wav) + on / 3600)
-    assert audio, "found no renditions: check --bird-dir, --syllable and --day"
     model, _ = load_best_model(resolve_model_path(model_path), device=device)
-    computed = embed_vocalizations(model, audio, sr, smooth_len_s=smooth_len)
-    new = np.stack([np.concatenate([_shrink(np.interp(np.linspace(0, 1, 200), np.linspace(0, 1, len(x) - 2 * pad), x[pad:-pad])[None])
-                                    for x in latent]) for latent in computed], 1)
-    hours, sd = np.array(hours), new.std(0).mean(1)[:, None]
-    a, b = ((x / sd).reshape(len(x), -1) for x in (saved, new))
-    distance = np.sqrt(np.maximum((a**2).mean(1)[:, None] + (b**2).mean(1) - 2 * a @ b.T / a.shape[1], 0))
-    match, error = distance.argmin(1), distance.min(1)
-    found = error < 0.1
-    result = {"n_saved": len(saved), "n_in_recordings": len(new), "share_of_saved_found": float(found.mean()),
-              "median_error_sd": float(np.median(error)),
-              "corr_of_daily_means": {k: float(np.corrcoef(saved[:, j].mean(0), new[:, j].mean(0))[0, 1]) for j, k in enumerate(LATENTS)},
-              "hours_in_recordings": [float(hours.min()), float(hours.max())]}
-    if found.sum() > 2:
-        result |= {"order_vs_time": float(spearmanr(np.flatnonzero(found), hours[match[found]])[0]),
-                   "hours_saved": [float(hours[match[found]].min()), float(hours[match[found]].max())]}
+    results = {}
+    for name, extend in (("onset to offset", False), ("as long as the longest in the recording", True)):
+        new, info = _latents(model, bird_dir, day, syllable, padding, smooth_len, extend)
+        assert len(new), "found no renditions: check --bird-dir, --syllable and --day"
+        new, hours = np.stack([_shrink(new[:, k]) for k in (0, 1)], 1), info[:, 0]
+        sd = new.std(0).mean(1)[:, None]
+        a, b = ((x / sd).reshape(len(x), -1) for x in (saved, new))
+        distance = np.sqrt(np.maximum((a**2).mean(1)[:, None] + (b**2).mean(1) - 2 * a @ b.T / a.shape[1], 0))
+        match, error = distance.argmin(1), distance.min(1)
+        found = error < 0.1
+        r = {"n_saved": len(saved), "n_in_recordings": len(new), "share_of_saved_found": float(found.mean()),
+             "median_error_sd": float(np.median(error)),
+             "corr_of_daily_means": {k: float(np.corrcoef(saved[:, j].mean(0), new[:, j].mean(0))[0, 1]) for j, k in enumerate(LATENTS)},
+             "hours_in_recordings": [float(hours.min()), float(hours.max())]}
+        if found.sum() > 2:
+            r |= {"order_vs_time": float(spearmanr(np.flatnonzero(found), hours[match[found]])[0]),
+                  "hours_saved": [float(hours[match[found]].min()), float(hours[match[found]].max())]}
+        results[name] = r
+    best = max(results, key=lambda k: results[k]["share_of_saved_found"])
+    r = results[best]
     with open(os.path.join(save_dir, f"verify_{syllable}_{day}.json"), "w") as f:
-        json.dump(result, f, indent=2)
-    print(json.dumps(result, indent=2))
-    print("same model and settings:", "yes" if found.mean() > 0.95 else "NO, or not all: saved renditions are not reproduced")
-    if found.sum() > 2:
-        print("in order of time:", "yes" if result["order_vs_time"] > 0.99 else "NO")
-        print("whole day covered:", "yes" if result["hours_saved"][1] > hours.max() - 1 else "NO: ignore within-day and overnight results")
+        json.dump({"best": best, **results}, f, indent=2)
+    print(json.dumps(results, indent=2))
+    if r["share_of_saved_found"] <= 0.95:
+        print(f"same model and settings: NO, only {r['share_of_saved_found']:.0%} of saved renditions are reproduced, so their order and "
+              "hours cannot be judged. Use `embed`")
+        return
+    print("same model and settings: yes\nrenditions were cut:", best)
+    print("in order of time:", "yes" if r["order_vs_time"] > 0.99 else "NO")
+    print("whole day covered:", "yes" if r["hours_saved"][1] > r["hours_in_recordings"][1] - 1 else "NO: ignore within-day and overnight results")
 
 
 # ---- figures
@@ -520,4 +605,4 @@ def _plot_day_night(by_day, whole, path):
 
 
 if __name__ == "__main__":
-    fire.Fire({"analyze": analyze, "verify": verify})
+    fire.Fire({"embed": embed, "analyze": analyze, "verify": verify})

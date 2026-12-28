@@ -134,7 +134,7 @@ def test_start_time():
 
 
 @pytest.mark.parametrize("name", ["recording_20220310_{:02d}0507nrd", "org545_1_3_10_{}_5_7"])
-def test_verify(tmp_path, make_model, name):
+def test_verify(tmp_path, make_model, name, capsys):
     sr, rng, model = 20000, np.random.default_rng(0), make_model(tau=1 / 20000, n_layers=1)
     (tmp_path / "model").mkdir()
     save_model(model, torch.optim.Adam(model.parameters()), str(tmp_path / "model" / "checkpoint_1.tar"),
@@ -155,13 +155,31 @@ def test_verify(tmp_path, make_model, name):
     out = embed_vocalizations(model, audio, sr, smooth_len_s=0.005)
     omega, gamma = (np.stack([np.interp(np.linspace(0, 1, 200), np.linspace(0, 1, len(x) - 8000), x[4000:-4000]) for x in v]) for v in out)
 
-    def check(order):
+    def check(order, omega=omega, gamma=gamma):
         with open(tmp_path / jl.FILE.format("A"), "wb") as f:
             pickle.dump({"omega": [omega[order]], "gamma": [gamma[order]], "days": [20220310]}, f)
         jl.verify(str(tmp_path), str(tmp_path / "out"), str(tmp_path / "bird"), str(tmp_path / "model"), device="cpu")
-        return json.load(open(tmp_path / "out/verify_A_20220310.json"))
+        r = json.load(open(tmp_path / "out/verify_A_20220310.json"))
+        return r["best"], r[r["best"]]
 
-    r = check(np.arange(8))
-    assert r["share_of_saved_found"] == 1 and r["order_vs_time"] == pytest.approx(1) and r["hours_saved"] == r["hours_in_recordings"]
-    r = check(np.array([4, 0, 3, 1]))
+    best, r = check(np.arange(8))
+    assert best == "onset to offset" and r["share_of_saved_found"] == 1 and r["order_vs_time"] == pytest.approx(1)
+    assert r["hours_saved"] == r["hours_in_recordings"]
+    _, r = check(np.array([4, 0, 3, 1]))
     assert r["share_of_saved_found"] == 1 and r["order_vs_time"] < 0.9 and r["hours_saved"][1] < 16 < r["hours_in_recordings"][1]
+
+    # `embed` gives the same trajectories, in order of time
+    jl.embed(str(tmp_path / "new"), str(tmp_path / "bird"), str(tmp_path / "model"), syllables="A", device="cpu")
+    d = pickle.load(open(tmp_path / "new" / jl.FILE.format("A"), "rb"))
+    assert d["days"] == [20220310] and np.allclose(d["omega"][0], omega, atol=1e-4) and np.allclose(d["gamma"][0], gamma, atol=1e-4)
+    assert np.all(np.diff(d["hours"][0]) > 0) and np.allclose(d["duration"][0], [0.1, 0.12] * 4)
+    ages, X = jl._read(tmp_path / "new" / jl.FILE.format("A"), 20211221)
+    assert ages.tolist() == [79] and X[0].shape == (8, 2, 100)
+
+    # made by the old loader: the first rendition of each recording is as long as the second
+    long, _ = jl._latents(jl.load_best_model(str(tmp_path / "model"), device="cpu")[0], str(tmp_path / "bird"), 20220310, "A", 0.2, 0.005, True)
+    assert not np.allclose(long[0, 0], omega[0], atol=1e-3) and np.allclose(long[1, 0], omega[1], atol=1e-4)
+    best, r = check(np.arange(8), long[:, 0], long[:, 1])
+    assert best.startswith("as long as") and r["share_of_saved_found"] == 1
+    check(np.arange(8), long[:, 0] + 5, long[:, 1])
+    assert "cannot be judged" in capsys.readouterr().out
