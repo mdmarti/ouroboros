@@ -13,7 +13,9 @@ Commands (all but `embed` run without a GPU)
     select   which renditions are compared, and how many there are   -> SAVE/renditions.csv, days.csv
     embed    omega (Hz) and gamma of those renditions                -> SAVE/trajectories/<bird>_<syllable>.npz
     analyze  everything below                                        -> SAVE/results/
-    run      all of the above
+    jump     is there a break in the song on the muscimol day? From the same trajectories -> SAVE/results/jumps.csv, jump_tests.csv,
+             jump.svg
+    run      select, embed and analyze
 
 Trajectories
 ------------
@@ -35,6 +37,17 @@ Measures of one day (last 50 minus first 50)
                      renditions of a song bout are not independent
 Duration, loudness and the hours between first and last 50 are reported in the same way: if they differ between saline and
 muscimol too, they could be the reason for a difference in the others.
+
+Jump (added after `analyze` showed no clear effect of muscimol: exploratory)
+---------------------------------------------------------------------------
+Muscimol was infused before lights on, so all songs of that day are with muscimol. If it disrupts what the anterior forebrain
+pathway was doing, the song should differ more from the day before than it does normally.
+    jump         size of the difference between two consecutive days at the same time of day (first 50 vs first 50, last 50 vs last
+                 50, squares averaged), corrected for noise as `change` is. A daily rhythm, such as warming up, cancels
+    main test    jump into muscimol (from saline) vs jump into saline (from the day before), syllables averaged within bird,
+                 exact sign flip across birds. All else in jump_tests.csv is secondary: first and last 50, omega and gamma, variability
+                 between renditions, and duration and loudness, which would be another explanation for a jump
+A jump means that the song is different, not that learning is blocked.
 
 Tests
 -----
@@ -362,6 +375,76 @@ def analyze_trajectories(renditions, X, out_dir, n_perm=2000, seed=0):
     _plot_days(days, os.path.join(out_dir, "by_day.svg"))
 
 
+# ---- a break on the muscimol day?
+
+JUMPS = {"jump": "main", "jump_first": "secondary", "jump_last": "secondary", "jump_omega": "secondary", "jump_gamma": "secondary",
+         "variability": "secondary", "duration_jump_ms": "other explanation", "loudness_jump_db": "other explanation"}
+KINDS = {("before", "saline"): "into saline", ("saline", "muscimol"): "into muscimol", ("muscimol", "after"): "out of muscimol"}
+
+
+def _syllable_jumps(r, X):
+    """one row for each pair of consecutive days of one syllable"""
+    r = r.reset_index(drop=True)
+    parts = r.groupby(["day", "part"]).indices
+    within = np.mean([X[i].var(0, ddof=1).mean(1) for i in parts.values()], axis=0)
+    Z = X / np.sqrt(within)[None, :, None]
+    means = {k: _Mean(Z[i], r.file.to_numpy()[i]) for k, i in parts.items()}
+    spread = {k: np.sqrt(Z[i].var(0, ddof=1).mean()) for k, i in parts.items()}
+    r = r.assign(duration=1000 * (r.offset - r.onset))
+    role, sound = r.groupby("day").role.first(), r.groupby(["day", "part"])[["duration", "loudness"]].mean()
+    rows = []
+    for d in sorted(role.index):
+        if not all((day, part) in parts for day in (d - 1, d) for part in ("first", "last")):
+            continue
+        pairs = {part: (means[d - 1, part], means[d, part]) for part in ("first", "last")}
+
+        def size(which=("first", "last"), latent=slice(None)):
+            each = [_size(*pairs[p], latent) for p in which]
+            return _root(np.mean(np.sign(each) * np.square(each)))
+
+        moved = (sound.loc[d] - sound.loc[d - 1]).abs().mean()
+        rows.append({"day": d, "role": role[d], "kind": KINDS.get((role[d - 1], role[d]), "other"), "jump": size(),
+                     "jump_first": size(["first"]), "jump_last": size(["last"]), "jump_omega": size(latent=0), "jump_gamma": size(latent=1),
+                     "variability": np.mean([spread[d, p] for p in pairs]), "duration_jump_ms": moved.duration, "loudness_jump_db": moved.loudness})
+    return pd.DataFrame(rows)
+
+
+def jump_tests(jumps):
+    rows = []
+    for m, status in JUMPS.items():
+        p = jumps[jumps.kind.isin(["into saline", "into muscimol"])].pivot(index=["bird", "syllable"], columns="kind", values=m)
+        p = p.reindex(columns=["into saline", "into muscimol"]).dropna()
+        if p.empty:
+            continue
+        birds = p.groupby("bird").mean()
+        d = birds["into muscimol"] - birds["into saline"]
+        rows.append({"measure": m, "status": status, "saline": birds["into saline"].mean(), "muscimol": birds["into muscimol"].mean(),
+                     "difference": d.mean(), "birds_higher": int((d > 0).sum()), "n_birds": len(d),
+                     "syllables_higher": int((p["into muscimol"] > p["into saline"]).sum()), "n_syllables": len(p), "p": sign_flip(d),
+                     "smallest_possible_p": 2.0 ** (1 - len(d))})
+    return pd.DataFrame(rows)
+
+
+def jump(save_dir):
+    """see 'Jump' at the top of this file. No GPU, needs `embed` to have run"""
+    jump_trajectories(*_load(save_dir), os.path.join(save_dir, "results"))
+
+
+def jump_trajectories(renditions, X, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    renditions = renditions.reset_index(drop=True)
+    jumps = pd.concat([_syllable_jumps(r, X[r.index]).assign(bird=b, syllable=s) for (b, s), r in renditions.groupby(["bird", "syllable"])],
+                      ignore_index=True)
+    tests = jump_tests(jumps)
+    assert len(tests), "no syllable has the day before saline, saline and muscimol"
+    jumps.to_csv(os.path.join(out_dir, "jumps.csv"), index=False)
+    tests.to_csv(os.path.join(out_dir, "jump_tests.csv"), index=False)
+    print(jumps.pivot_table(index=["bird", "syllable"], columns="kind", values="jump").reindex(
+        columns=["into saline", "into muscimol", "out of muscimol", "other"]).round(2).to_string())
+    print("\n" + tests.round(3).to_string(index=False))
+    _plot_jumps(jumps, tests, os.path.join(out_dir, "jump.svg"))
+
+
 # ---- figures
 
 LABELS = {"d_predicted_age": "Change in predicted\nage (days)", "change": r"Size of change in $\omega, \gamma$" + "\n(SD)",
@@ -452,6 +535,32 @@ def _plot_days(days, path):
     _save(fig, path)
 
 
+@plt.rc_context({"font.size": 9, "axes.titlesize": 10, "axes.labelsize": 9, "xtick.labelsize": 8, "ytick.labelsize": 8})
+def _plot_jumps(jumps, tests, path):
+    """the main comparison and variability (line: bird, dot: syllable), and all jumps around the muscimol day"""
+    fig, axs = plt.subplots(1, 3, figsize=(10, 3.3), layout="constrained", width_ratios=[1, 1.4, 1])
+    kinds = ["into saline", "into muscimol"]
+    for ax, m, label in ((axs[0], "jump", "Difference from the day before (SD)"), (axs[2], "variability", "SD between renditions")):
+        t = jumps[jumps.kind.isin(kinds)].pivot(index=["bird", "syllable"], columns="kind", values=m).dropna()
+        for bird, b in t.groupby("bird").mean().iterrows():
+            ax.plot([0, 1], b[kinds], color=OTHER, lw=2, zorder=1)
+        for x, k, c in zip((0, 1), kinds, (SALINE, MUSCIMOL)):
+            ax.scatter(np.full(len(t), x), t[k], s=36, color=c, edgecolor="white", lw=1, zorder=2)
+        w = tests.set_index("measure").loc[m]
+        ax.set_xticks([0, 1], ["Saline", "Muscimol"])
+        ax.set_xlim(-0.4, 1.4)
+        format_axis(ax, title=f"Higher in {w.birds_higher} of {w.n_birds} birds, p = {w.p:.3g}", ylabel=label)
+    axs[0].axhline(0, color=OTHER, lw=0.8, ls=":", zorder=0)
+    for (bird, _), g in jumps.groupby(["bird", "syllable"]):
+        x = g.day - MUSCIMOL_DAY[bird]
+        axs[1].plot(x, g.jump, color=OTHER, lw=1.2, zorder=1)
+        axs[1].scatter(x, g.jump, s=26, color=[{"saline": SALINE, "muscimol": MUSCIMOL}.get(k, OTHER) for k in g.role], edgecolor="white", lw=0.8, zorder=2)
+    axs[1].axhline(0, color=OTHER, lw=0.8, ls=":", zorder=0)
+    axs[1].xaxis.get_major_locator().set_params(integer=True)
+    format_axis(axs[1], title="Each line: one syllable", xlabel="Day (0: muscimol)", ylabel="Difference from the day before (SD)")
+    _save(fig, path)
+
+
 def run(data_dir, save_dir, model_prefix, n=50, device="cuda", n_perm=2000):
     select(data_dir, save_dir, n=n)
     embed(save_dir, model_prefix, device=device)
@@ -459,4 +568,4 @@ def run(data_dir, save_dir, model_prefix, n=50, device="cuda", n_perm=2000):
 
 
 if __name__ == "__main__":
-    fire.Fire({"select": select, "embed": embed, "analyze": analyze, "run": run})
+    fire.Fire({"select": select, "embed": embed, "analyze": analyze, "jump": jump, "run": run})

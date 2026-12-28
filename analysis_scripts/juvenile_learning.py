@@ -13,6 +13,8 @@ order of time) per day, and 'days' (YYYYMMDD). No model or GPU is needed.
              renditions in order of time, and which hours of the day do they cover?      -> SAVE/verify_<syllable>_<day>.json
     analyze  the four analyses below, for all syllables                                   -> SAVE/*.csv, *.svg
 
+    predictability   does one day tell what happens on the next? (see 5.)          -> SAVE/predictability.csv, .svg
+
 All are about whole trajectories: omega and gamma at 100 times from onset to offset, each latent divided by its SD across
 renditions of a day (one number per syllable). There is one test per syllable; results per time point are corrected for all
 time points and both latents. p values per syllable are also given corrected (Holm) for the number of syllables.
@@ -48,6 +50,18 @@ really are that alike).
     night_continuation: as in 3, with D1 within a day and D2 the night after: 0 the night keeps the change, -1 undoes it.
     A daily rhythm (e.g. warming up every morning) also gives -1, but no progress.
     This needs first and last renditions that are from the morning and evening: see the warning about capped days, and `verify`.
+
+5. Can one day be predicted from the days before? (`predictability`)
+    daily pattern   change within a day (last - first `n`). `similarity` between days 1, 2, ... apart: correlation of the patterns,
+                    corrected for noise (1: the same every day). Alike at all distances means a daily rhythm; alike only for
+                    neighbouring days means learning that carries on. p: against patterns of random sign
+    direction       change over `g` days up to yesterday, vs change over the `g` days from today on. They have no day in common,
+                    since the noise of a shared day would make them opposite. p: against days in random order
+    skill           how much smaller (squared) errors are when tomorrow is predicted from the last k days, compared to predicting no
+                    change (for the daily pattern: compared to no pattern). 0 or less: no use. The size of the predicted change is
+                    fitted on the other days. `possible`: skill of a perfect prediction, which cannot predict noise (daily pattern only)
+    jump            difference between consecutive days at the same time of day, as in muscimol_analysis.py: how much it varies from
+                    one day to the next without any manipulation
 
 Duration and loudness are not in the saved files, so changes in them are not controlled for.
 """
@@ -362,6 +376,148 @@ def analyze(data_dir, save_dir, syllables="A,B,C,D", hatch_date=20211221, alpha=
     _plot_day_night(by_day, whole, os.path.join(save_dir, "day_and_night.svg"))
 
 
+# ---- can one day be predicted from the days before?
+
+
+def _boot_ratio(top, bottom, rng, block=3, n=4000):
+    """95% interval of sum(top) / sum(bottom), resampling blocks of neighbouring days"""
+    k = len(top)
+    starts = rng.integers(k, size=(n, int(np.ceil(k / block))))
+    i = ((starts[:, :, None] + np.arange(block)) % k).reshape(n, -1)[:, :k]
+    return np.percentile(np.asarray(top)[i].sum(1) / np.asarray(bottom)[i].sum(1), [2.5, 97.5])
+
+
+def _skill(target, guess, rng):
+    """1 - error / size of target, with guess scaled by a factor fitted on the other days"""
+    tg, gg, tt = (target * guess).sum(1), (guess**2).sum(1), (target**2).sum(1)
+    b = (tg.sum() - tg) / (gg.sum() - gg)
+    error = tt - 2 * b * tg + b**2 * gg
+    low, high = _boot_ratio(error, tt, rng)
+    return {"value": 1 - error.sum() / tt.sum(), "ci_low": 1 - high, "ci_high": 1 - low, "n": len(target)}
+
+
+def _similarity(D, V, ages, lag):
+    """noise-corrected correlation of daily patterns `lag` days apart; and the pairs"""
+    pairs = [(i, j) for i in range(len(ages)) for j in range(i, len(ages)) if ages[j] - ages[i] == lag]
+    if len(pairs) < 5:
+        return np.nan, []
+    i, j = np.array(pairs).T
+    size = np.sum(D**2 - V, axis=1)
+    bottom = size[i].sum() * size[j].sum() if min(size[i].sum(), size[j].sum()) > 0 else np.nan
+    return (D[i] * D[j]).sum() / np.sqrt(bottom), pairs
+
+
+def predict(ages, Z, n, rng, n_perm=2000, max_lag=10, history=(1, 3, 5), block=5):
+    """Z: one array (renditions x features) per day, in SD. Rows of 'what', 'days' (lag, g or k), value, interval, p, n"""
+    rows, add = [], lambda what, days, **k: rows.append({"what": what, "days": days, **k})
+    blocks = np.arange(n) // block
+    full = [d for d in range(len(ages)) if len(Z[d]) >= 2 * n]
+    first, last = ({d: _Mean(z, blocks) for d, z in ((d, Z[d][s]) for d in full)} for s in (slice(None, n), slice(-n, None)))
+    a = ages[full]
+    D, V = np.stack([last[d].mean - first[d].mean for d in full]), np.stack([last[d].var + first[d].var for d in full])
+
+    for lag in range(1, max_lag + 1):
+        value, pairs = _similarity(D, V, a, lag)
+        if not pairs:
+            continue
+        gram, (i, j) = D @ D.T, np.array(pairs).T
+        flips = rng.choice([-1.0, 1.0], size=(n_perm, len(D)))
+        add("daily pattern: similarity", lag, value=value, n=len(pairs),
+            p=float(_p(np.abs((flips[:, i] * flips[:, j]) @ gram[i, j]), abs(gram[i, j].sum()))))
+    at = {age: x for x, age in enumerate(a)}
+    targets = [t for t in a if all(t - h in at for h in range(1, max(history) + 1))]
+    if len(targets) > 5:
+        now = [at[t] for t in targets]
+        possible = 1 - V[now].sum() / (D[now] ** 2).sum()
+        for k in history:
+            guess = np.stack([D[[at[t - h] for h in range(1, k + 1)]].mean(0) for t in targets])
+            add("daily pattern: skill", k, **_skill(D[now], guess, rng), possible=possible)
+
+    m, at = np.stack([z.mean(0) for z in Z]), {age: x for x, age in enumerate(ages)}
+    for g in (1, 3):
+        days = [t for t in ages if all(x in at for x in (t - 1 - g, t - 1, t, t + g))]
+        if len(days) < 6:
+            continue
+        index = np.array([[at[t - 1 - g], at[t - 1], at[t], at[t + g]] for t in days])
+        gram = m @ m.T
+
+        def corr(order):
+            q, w, e, r = order[index].T
+            top = gram[w, r] - gram[w, e] - gram[q, r] + gram[q, e]
+            return top.sum() / np.sqrt((gram[w, w] - 2 * gram[w, q] + gram[q, q]).sum() * (gram[r, r] - 2 * gram[r, e] + gram[e, e]).sum())
+
+        value = corr(np.arange(len(m)))
+        null = np.array([corr(rng.permutation(len(m))) for _ in range(n_perm)])
+        add("direction: similarity", g, value=value, p=float(_p(np.abs(null), abs(value))), n=len(days))
+    longest = 7
+    targets = [t for t in ages if all(t - h in at for h in range(1, longest + 1))]
+    if len(targets) > 5:
+        yesterday = np.stack([m[at[t - 1]] for t in targets])
+        target = np.stack([m[at[t]] for t in targets]) - yesterday
+        for k in (3, 5, longest):
+            past = np.stack([[m[at[t - h]] for h in range(k, 0, -1)] for t in targets])  # targets x days x features
+            x = np.arange(k) - (k - 1) / 2
+            slope = np.einsum("d,tdf->tf", x, past) / (x**2).sum()
+            add("day mean: skill of trend", k, **_skill(target, slope, rng))
+            add("day mean: skill of average", k, **_skill(target, past.mean(1) - yesterday, rng))
+
+    jumps = {}
+    for x, d in enumerate(full):
+        if x and ages[d] - ages[full[x - 1]] == 1:
+            each = [_size(k[full[x - 1]], k[d]) for k in (first, last)]
+            sq = np.mean(np.sign(each) * np.square(each))
+            jumps[ages[d]] = np.sign(sq) * np.sqrt(abs(sq))
+    v = np.array(list(jumps.values()))
+    if len(v):
+        low, high = np.percentile(v, [5, 95])
+        add("jump: median, and 5-95% of days", 1, value=np.median(v), ci_low=low, ci_high=high, n=len(v))
+        up = [jumps[t] - jumps[t - 1] for t in jumps if t - 1 in jumps]
+        if len(up):
+            low, high = np.percentile(up, [5, 95])
+            add("jump minus the jump before: median, and 5-95%", 1, value=np.median(up), ci_low=low, ci_high=high, n=len(up))
+    return pd.DataFrame(rows).reindex(columns=["what", "days", "value", "ci_low", "ci_high", "p", "possible", "n"])
+
+
+@plt.rc_context({"font.size": 9, "axes.titlesize": 10, "axes.labelsize": 9, "xtick.labelsize": 8, "ytick.labelsize": 8})
+def _plot_predictability(table, path):
+    fig, axs = plt.subplots(1, 3, figsize=(11, 3.3), layout="constrained")
+    syllables = list(table.syllable.unique())
+    colors = dict(zip(syllables, ("#2a78d6", "#1baf7a", "#eda100", "#4a3aa7", "#e34948", "#a3a29c")))
+    panels = (("daily pattern: similarity", "Is the daily pattern the same?", "Days apart", "Similarity (1: same)"),
+              ("daily pattern: skill", "Daily pattern from the last days", "Days used", "Skill (0: no use)"),
+              ("day mean: skill of trend", "Next day from the recent trend", "Days used", "Skill (0: no use)"))
+    for ax, (what, title, xlabel, ylabel) in zip(axs, panels):
+        for i, s in enumerate(syllables):
+            t = table[(table.syllable == s) & (table.what == what)]
+            x = t.days + (i - (len(syllables) - 1) / 2) * 0.12
+            if t.ci_low.notna().any():
+                ax.vlines(x, t.ci_low, t.ci_high, color=colors[s], lw=1.5)
+                ax.plot(x, t.value, "o", color=colors[s], ms=6, mec="white", label=s)
+            else:
+                ax.plot(t.days, t.value, "-o", color=colors[s], ms=5, mec="white", lw=1.5, label=s)
+        ax.axhline(0, color=GRID, lw=0.8, ls=":")
+        format_axis(ax, title=title, xlabel=xlabel, ylabel=ylabel)
+        ax.set_xticks(sorted(table[table.what == what].days.unique()))
+    axs[0].legend(frameon=False, ncols=len(syllables), fontsize=8, title="Syllable", title_fontsize=8)
+    _save(fig, path)
+
+
+def predictability(data_dir, save_dir, syllables="A,B,C,D", hatch_date=20211221, n=50, n_perm=2000, seed=0):
+    """see 5. at the top of this file. data_dir: with the files made by `embed`"""
+    os.makedirs(save_dir, exist_ok=True)
+    rng, tables = np.random.default_rng(seed), []
+    for s in syllables.split(",") if isinstance(syllables, str) else syllables:
+        ages, X = _read(os.path.join(data_dir, FILE.format(s)), hatch_date)
+        sd = np.sqrt(np.mean([x.var(0, ddof=1).mean(1) for x in X], axis=0))
+        tables.append(predict(ages, [(x / sd[:, None]).reshape(len(x), -1) for x in X], n, rng, n_perm).assign(syllable=s))
+    table = pd.concat(tables, ignore_index=True)
+    table.to_csv(os.path.join(save_dir, "predictability.csv"), index=False)
+    print(table.pivot(index=["what", "days"], columns="syllable", values="value").round(2).to_string())
+    print("\np values")
+    print(table.dropna(subset="p").pivot(index=["what", "days"], columns="syllable", values="p").round(3).to_string())
+    _plot_predictability(table, os.path.join(save_dir, "predictability.svg"))
+
+
 # ---- is the saved file what we think it is?
 
 
@@ -605,4 +761,4 @@ def _plot_day_night(by_day, whole, path):
 
 
 if __name__ == "__main__":
-    fire.Fire({"embed": embed, "analyze": analyze, "verify": verify})
+    fire.Fire({"embed": embed, "analyze": analyze, "predictability": predictability, "verify": verify})

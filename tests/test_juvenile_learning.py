@@ -183,3 +183,47 @@ def test_verify(tmp_path, make_model, name, capsys):
     assert best.startswith("as long as") and r["share_of_saved_found"] == 1
     check(np.arange(8), long[:, 0] + 5, long[:, 1])
     assert "cannot be judged" in capsys.readouterr().out
+
+
+def _song(rng, kind, n=120):
+    """days of renditions x 200, in SD: a pattern within the day, and steps between days"""
+    kernel = np.hanning(31) / np.linalg.norm(np.hanning(31))
+    shape = lambda: np.convolve(rng.standard_normal(260), kernel, "same")[30:-30]
+    same, trend, state, Z = shape(), shape(), np.zeros(200), []
+    for d in AGES:
+        state = state + (0.25 * trend if kind == "trend" else 0.4 * shape())
+        pattern = 0.5 * (same if kind == "rhythm" else shape())
+        Z.append(state + np.linspace(0, 1, n)[:, None] * pattern + rng.standard_normal((n, 200)) * 0.7 + rng.standard_normal((n, 1)) * 0.7)
+    return Z
+
+
+@pytest.mark.parametrize("kind", ["nothing", "rhythm", "trend"])
+def test_predict(kind):
+    rng, hits, values = np.random.default_rng(6), [], []
+    for _ in range(12):
+        t = jl.predict(AGES, _song(rng, kind), 50, rng, n_perm=200).set_index(["what", "days"])
+        hits.append(t.p.dropna() < 0.05), values.append(t.value)
+    hits, v = pd.concat(hits, axis=1).mean(1), pd.concat(values, axis=1).mean(1)
+    assert t.n["daily pattern: similarity", 1] == 32 and t.n["daily pattern: skill", 5] == 28
+    if kind == "nothing":
+        assert abs(v["daily pattern: similarity", 1]) < 0.15 and abs(v["direction: similarity", 1]) < 0.1 and hits.mean() < 0.15
+        assert v["daily pattern: skill", 5] < 0.02 and v["day mean: skill of trend", 7] < 0.02
+    elif kind == "rhythm":
+        assert v["daily pattern: similarity", 1] == pytest.approx(1, abs=0.1) and v["daily pattern: similarity", 10] == pytest.approx(1, abs=0.1)
+        assert hits["daily pattern: similarity", 1] == 1 and v["daily pattern: skill", 5] > 0.7 * t.possible["daily pattern: skill", 5]
+        assert v["day mean: skill of trend", 7] < 0.05
+    else:
+        assert v["direction: similarity", 3] > 0.7 and hits["direction: similarity", 3] == 1 and v["day mean: skill of trend", 7] > 0.1  # at most 1/3: noise of days
+        assert abs(v["daily pattern: similarity", 1]) < 0.15
+
+
+def test_predictability_command(tmp_path, capsys):
+    rng = np.random.default_rng(7)
+    for s, kind in (("A", "rhythm"), ("B", "trend")):
+        Z = [z.reshape(120, 2, 100) * np.array([0.01, 0.2])[:, None] for z in _song(rng, kind)]
+        with open(tmp_path / jl.FILE.format(s), "wb") as f:
+            pickle.dump({"omega": [z[:, 0] for z in Z], "gamma": [z[:, 1] for z in Z], "days": [20220224 + d if d < 5 else 20220301 + d - 5 for d in range(33)]}, f)
+    jl.predictability(str(tmp_path), str(tmp_path / "out"), syllables="A,B", n_perm=100)
+    t = pd.read_csv(tmp_path / "out" / "predictability.csv").set_index(["syllable", "what", "days"]).value
+    assert t["A", "daily pattern: similarity", 1] > 0.8 > 0.4 > abs(t["B", "daily pattern: similarity", 1])
+    assert (tmp_path / "out" / "predictability.svg").stat().st_size > 0 and "p values" in capsys.readouterr().out

@@ -147,3 +147,43 @@ def test_end_to_end(muscimol_like):
     ma.select(str(muscimol_like / "data"), out, n=3)
     with pytest.raises(AssertionError, match="other renditions"):
         ma.analyze(out)
+
+
+@pytest.mark.parametrize("extra", [0.0, 1.0])
+def test_jump(tmp_path, extra):
+    """a daily rhythm in all songs, steps of the same size every night, and an `extra` break on the muscimol day only"""
+    rng = np.random.default_rng(5)
+    rows, X = [], []
+    for bird, mday in ma.MUSCIMOL_DAY.items():
+        shape = lambda: np.stack([np.sin(np.linspace(0, rng.uniform(3, 9), T) + rng.uniform(0, 6)) for _ in range(2)])
+        state, rhythm, broken = np.zeros((2, T)), shape(), shape()
+        for day in range(mday - 3, mday + 3):
+            state = state + 0.4 * shape()
+            for part in ("first", "last"):
+                mean = state + rhythm * (part == "last") * rng.uniform(0.9, 1.1) + extra * broken * (day == mday)
+                X.append(100 * (mean + rng.standard_normal((50, 2, 1)) * 0.6 + rng.standard_normal((50, 2, T)) * 0.6))
+                rows.append(pd.DataFrame({"bird": bird, "syllable": "B", "day": day, "role": ma._role(day, mday), "part": part, "onset": 0.0,
+                                          "offset": 0.1, "loudness": 0.0, "file": [f"{day}{part}{i // 4}" for i in range(50)]}))
+    ma.jump_trajectories(pd.concat(rows, ignore_index=True), np.concatenate(X), str(tmp_path))
+    j = pd.read_csv(tmp_path / "jumps.csv")
+    assert j.kind.value_counts().to_dict() == {"other": 10, "into saline": 5, "into muscimol": 5, "out of muscimol": 5}
+    normal = j[j.kind.isin(["other", "into saline"])].jump
+    assert 0.2 < normal.mean() < 0.5  # the step, not the rhythm of 0.7
+    t = pd.read_csv(tmp_path / "jump_tests.csv").set_index("measure")
+    assert t.status["jump"] == "main" and (tmp_path / "jump.svg").stat().st_size > 0
+    if extra:
+        assert t.birds_higher["jump"] == 5 and t.p["jump"] == 0.0625 and t.difference["jump"] > 0.25
+        assert j[j.kind == "out of muscimol"].jump.mean() > normal.mean() + 0.2
+    else:
+        assert abs(t.difference["jump"]) < 0.1 and t.p["jump"] > 0.0625
+
+
+def test_jump_variability():
+    rng = np.random.default_rng(0)
+    r = pd.DataFrame({"day": np.repeat([84, 85], 100), "part": np.tile(np.repeat(["first", "last"], 50), 2), "onset": 0.0, "offset": 0.1,
+                      "loudness": 0.0, "file": np.arange(200) // 5, "role": np.repeat(["saline", "muscimol"], 100)})
+    r = pd.concat([r[:100].assign(day=83, role="before"), r], ignore_index=True)
+    X = rng.standard_normal((300, 2, T)) * np.where(r.day == 85, 0.5, 1)[:, None, None]
+    j = ma._syllable_jumps(r, X).set_index("kind")
+    assert j.variability["into muscimol"] / j.variability["into saline"] == pytest.approx(0.5, abs=0.03)
+    assert abs(j.jump["into muscimol"]) < 0.1
